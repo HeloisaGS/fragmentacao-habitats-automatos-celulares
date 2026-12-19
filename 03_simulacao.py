@@ -1,4 +1,3 @@
-
 """
 03_simulacao.py
 
@@ -10,12 +9,26 @@ Estados:
     2 = floresta degradada
     3 = floresta perdida
 
-Vizinhança de Moore (8 vizinhos).
+Vizinhança de Moore (8 vizinhos) para o contágio.
 Atualização síncrona: todas as transições são calculadas
 com base no estado da grade no início de cada passo.
+
+EFEITO DE BORDA
+    A exposição à borda de cada célula é a soma ponderada das células de
+    matriz em um raio de alguns vizinhos, com peso decaindo exponencialmente
+    com a distância (alcance_borda). Só a matriz ORIGINAL conta: floresta
+    perdida é mortalidade de árvores, não vira área aberta. Assim, o dano
+    fica concentrado nas bordas e o interior das florestas grandes se
+    mantém preservado, enquanto fragmentos pequenos (onde todo ponto está
+    perto de uma borda) são degradados por inteiro.
+
+    saudável -> degradada : p_base + p_borda*exposição + p_contagio*f_degradada
+    degradada -> perdida  : q_base + q_borda*exposição + q_contagio*f_degradada
+    degradada -> saudável : recuperacao * (1 - exposição)
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
 import numpy as np
 from scipy import ndimage
 
@@ -45,16 +58,21 @@ KERNEL = np.array([
 class Parametros:
     # Transição de floresta saudável para degradada.
     p_base: float = 0.0005
-    p_borda: float = 0.05
-    p_contagio: float = 0.10
+    p_borda: float = 0.06
+    p_contagio: float = 0.05
 
     # Transição de floresta degradada para perdida.
-    q_base: float = 0.001
+    q_base: float = 0.0005
     q_borda: float = 0.03
-    q_contagio: float = 0.06
+    q_contagio: float = 0.03
 
-    # Recuperação da floresta degradada.
-    recuperacao: float = 0.02
+    # Recuperação da floresta degradada (reduzida pela exposição à borda).
+    # Precisa ser alta o bastante para que o contágio não se sustente
+    # sozinho no interior da floresta.
+    recuperacao: float = 0.10
+
+    # Distância característica (em células) da penetração do efeito de borda.
+    alcance_borda: float = 3.0
 
 
 def validar_parametros(par):
@@ -76,10 +94,42 @@ def validar_parametros(par):
             "entre 0 e 1."
         )
 
+    if par.alcance_borda <= 0:
+        raise ValueError("O alcance da borda deve ser positivo.")
+
 
 # ==========================================
-# 3. FRAÇÃO DE VIZINHOS
+# 3. FRAÇÃO DE VIZINHOS E EXPOSIÇÃO À BORDA
 # ==========================================
+
+@lru_cache(maxsize=None)
+def kernel_borda(alcance):
+    """
+    Kernel circular com peso exp(-distância / alcance).
+    Normalizado pela metade do peso total: uma célula junto a uma
+    borda reta (matriz ocupando metade da vizinhança) tem exposição
+    próxima de 0,7; no interior profundo, próxima de 0.
+    """
+    raio = int(np.ceil(3 * alcance))
+    y, x = np.mgrid[-raio:raio + 1, -raio:raio + 1]
+    dist = np.hypot(y, x)
+    pesos = np.where((dist > 0) & (dist <= raio), np.exp(-dist / alcance), 0.0)
+    return pesos / (pesos.sum() / 2)
+
+
+def exposicao_borda(mascara_matriz, alcance):
+    """
+    Exposição de cada célula à matriz (0 a 1), com decaimento exponencial
+    com a distância. O exterior da grade é tratado como matriz.
+    """
+    exposicao = ndimage.convolve(
+        mascara_matriz.astype(float),
+        kernel_borda(alcance),
+        mode="constant",
+        cval=1.0
+    )
+    return np.clip(exposicao, 0, 1)
+
 
 def fracao_vizinhos(mascara, valor_externo=0):
     """
@@ -109,17 +159,14 @@ def passo(grade, par, rng):
     As alterações são aplicadas simultaneamente na nova grade.
     """
 
-    # Matriz inclui áreas não florestais e floresta perdida.
-    mascara_matriz = (grade == MATRIZ) | (grade == PERDIDA)
-
-    # Fração de vizinhos na matriz.
-    # O exterior da grade também é considerado matriz.
-    f_mat = fracao_vizinhos(
-        mascara_matriz,
-        valor_externo=1
+    # Só a matriz original gera efeito de borda. Floresta perdida
+    # não avança a borda para o interior.
+    exposicao = exposicao_borda(
+        grade == MATRIZ,
+        par.alcance_borda
     )
 
-    # Fração de vizinhos degradados.
+    # Fração de vizinhos degradados (contágio local).
     f_deg = fracao_vizinhos(
         grade == DEGRADADA,
         valor_externo=0
@@ -128,7 +175,7 @@ def passo(grade, par, rng):
     # Probabilidade de degradação.
     p_deg = np.clip(
         par.p_base
-        + par.p_borda * f_mat
+        + par.p_borda * exposicao
         + par.p_contagio * f_deg,
         0,
         1
@@ -137,14 +184,14 @@ def passo(grade, par, rng):
     # Probabilidade de perda florestal.
     p_per = np.clip(
         par.q_base
-        + par.q_borda * f_mat
+        + par.q_borda * exposicao
         + par.q_contagio * f_deg,
         0,
         1
     )
 
-    # Recuperação somente quando não há vizinhos na matriz.
-    p_rec = par.recuperacao * (f_mat == 0)
+    # A recuperação é menor quanto maior a exposição à borda.
+    p_rec = par.recuperacao * (1 - exposicao)
 
     # Estados da grade atual.
     saudavel = grade == SAUDAVEL
